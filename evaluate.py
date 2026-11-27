@@ -3,15 +3,15 @@
 Works for both algorithms (detected from the run's config.json).
 
     # evaluate the final model of one run and save a video
-    python evaluate.py runs/dqn_baseline_s1 --video
+    python evaluate.py runs/dqn/dqn_baseline_s1 --video
 
     # every finished run, final models, with videos
-    python evaluate.py runs/*_s1 --video
+    python evaluate.py runs/*/*_s1 --video
 
     # watch learning progress: evaluate + film every intermediate checkpoint
-    python evaluate.py runs/ppo_baseline_s1 --progression --video --episodes 3
+    python evaluate.py runs/ppo/ppo_baseline_s1 --progression --video --episodes 3
 
-Outputs: <run>/eval_<checkpoint>.json and videos/<run>__<checkpoint>.mp4
+Outputs: <run>/eval_<checkpoint>.json and videos/<algo>/<run>__<checkpoint>.mp4
 
 Behavioural statistics (used in the report's Part 3):
   DQN  action frequencies, action-switch rate, LEFT<->RIGHT reversal rate ("twitchiness")
@@ -49,7 +49,7 @@ def evaluate_checkpoint(ckpt: Path, algo: str, episodes: int, seed: int, video: 
 
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("runs", nargs="+", type=Path, help="run directories, e.g. runs/dqn_baseline_s1")
+    p.add_argument("runs", nargs="+", type=Path, help="run directories, e.g. runs/dqn/dqn_baseline_s1")
     p.add_argument("--episodes", type=int, default=10)
     p.add_argument("--seed", type=int, default=12345)
     p.add_argument("--video", action="store_true", help="record the first episode to videos/")
@@ -67,7 +67,10 @@ def main(argv=None) -> None:
         algo = json.loads(cfg_path.read_text())["algo"]
         for ckpt in checkpoints_for(run_dir, args.progression):
             tag = "final" if ckpt.name == "model.pt" else ckpt.stem
-            video = str(args.video_dir / f"{run_dir.name}__{tag}.mp4") if args.video else None
+            video = None
+            if args.video:
+                (args.video_dir / algo).mkdir(parents=True, exist_ok=True)
+                video = str(args.video_dir / algo / f"{run_dir.name}__{tag}.mp4")
             res = evaluate_checkpoint(ckpt, algo, args.episodes, args.seed, video, args.epsilon, args.stochastic)
             res["checkpoint"] = str(ckpt)
             out = run_dir / f"eval_{tag}.json"

@@ -1,9 +1,10 @@
 """Experiment registry + runner for every baseline and ablation in the assignment.
 
 Each experiment is a named set of overrides on top of the algorithm's default
-config (the defaults ARE the baseline). Runs execute sequentially in separate
-processes and are skipped if already finished (runs/<name>_s<seed>/DONE exists),
-so the suite can be stopped and restarted at any time.
+config (the defaults ARE the baseline). Runs execute in separate processes, are
+written to runs/<algo>/<name>_s<seed>/ (algo = dqn or ppo) and are skipped if
+already finished (a DONE marker exists), so the suite can be stopped and
+restarted at any time.
 
     python experiments.py list
     python experiments.py run --suite ppo                 # all PPO runs
@@ -148,28 +149,29 @@ def main(argv=None) -> int:
 
     pending = []
     for name, seed in [(n, s) for s in args.seeds for n in names]:
-        if (Path(args.out_dir) / f"{name}_s{seed}" / "DONE").exists() and not args.force:
+        run_root = Path(args.out_dir) / name.split("_", 1)[0]  # runs/dqn/... and runs/ppo/...
+        if (run_root / f"{name}_s{seed}" / "DONE").exists() and not args.force:
             print(f"{name} seed={seed}: already done, skipping")
             continue
         script, overrides = reg[name]
-        pending.append((name, seed, build_command(script, name, overrides, seed, args.out_dir, extra)))
+        pending.append((name, seed, run_root, build_command(script, name, overrides, seed, str(run_root), extra)))
 
     t0 = time.time()
     failures: list[tuple] = []
     running: list[tuple] = []  # (name, seed, Popen, start, log_handle)
     last_status = time.time()
-    Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     total = len(pending)
     try:
         while pending or running:
             while pending and len(running) < args.jobs:
-                name, seed, cmd = pending.pop(0)
+                name, seed, run_root, cmd = pending.pop(0)
                 print(f"\n[start {total - len(pending)}/{total}] {' '.join(cmd[1:])}", flush=True)
                 if args.dry_run:
                     continue
+                run_root.mkdir(parents=True, exist_ok=True)
                 log = None
                 if args.jobs > 1:  # interleaved output is unreadable: send each run to its own log
-                    log = open(Path(args.out_dir) / f"{name}_s{seed}.log", "w")
+                    log = open(run_root / f"{name}_s{seed}.log", "w")
                     print(f"  output -> {log.name}")
                 env = {**os.environ, "PYTHONUNBUFFERED": "1"}  # so the log file shows live progress
                 proc = subprocess.Popen(cmd, cwd=HERE, env=env, stdout=log,
