@@ -11,8 +11,14 @@ videos/
 *.pt
 *.log
 
-# Packaged bundles for Colab
+# Archives (e.g. downloaded result bundles)
 *.zip
 
 # Notebook checkpoints
 .ipynb_checkpoints/
+
+# Generated outside the code-only repo (shared separately): figures, tests, report, brief
+results/
+tests/
+report/
+*.pdf
