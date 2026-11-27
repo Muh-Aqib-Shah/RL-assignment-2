@@ -16,8 +16,8 @@ Layout of the circular arrays (one slot per stored frame):
 A transition at slot i is   obs = frames[i-3 .. i],  next_obs = frames[i-2 .. i+1].
 Frames from before the episode start are replaced by the episode's first frame,
 which reproduces exactly how gymnasium's FrameStackObservation pads at reset.
-`tests/test_replay_buffer.py` checks the reconstruction against a naive buffer
-on real Breakout transitions.
+The reconstruction was checked against a naive buffer (storing full stacks) on
+real Breakout transitions.
 """
 
 from __future__ import annotations
