@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import warnings
 from pathlib import Path
 
@@ -42,13 +43,17 @@ N_BINS = 60
 # Glyphs such as λ fall back to DejaVu Sans, which has no semibold face; that is harmless.
 logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
 
+# Figures are one row of 4 panels, ~10 in wide, so they stay legible (>= 7 pt) when placed
+# at A4 text width in the report.
+PANEL_W, PANEL_H, HEADER_IN = 2.55, 2.45, 0.5
+
 plt.rcParams.update({
     "font.family": ["Segoe UI", "DejaVu Sans"],
-    "font.size": 9,
+    "font.size": 10,
     "axes.edgecolor": AXIS,
     "axes.labelcolor": INK_2,
     "axes.titlecolor": INK,
-    "axes.titlesize": 10,
+    "axes.titlesize": 10.5,
     "axes.titleweight": "semibold",
     "axes.titlelocation": "left",
     "axes.spines.top": False,
@@ -76,11 +81,21 @@ def _read_csv(path: Path) -> pd.DataFrame:
     return pd.read_csv(path)
 
 
+def find_run_dirs(runs_dir: Path, name: str) -> list[Path]:
+    """runs/<name>_s<seed> or runs/<algo>/<name>_s<seed>. If the same run exists in two
+    places (e.g. an unfinished copy), the finished one (with a DONE marker) wins."""
+    found: dict[str, Path] = {}
+    for d in sorted(runs_dir.rglob(f"{name}_s*")):
+        if not (d.is_dir() and re.fullmatch(rf"{re.escape(name)}_s\d+", d.name) and (d / "config.json").exists()):
+            continue
+        if d.name not in found or ((d / "DONE").exists() and not (found[d.name] / "DONE").exists()):
+            found[d.name] = d
+    return [found[k] for k in sorted(found)]
+
+
 def load_runs(runs_dir: Path, name: str) -> list[dict]:
     runs = []
-    for d in sorted(runs_dir.glob(f"{name}_s*")):
-        if not (d / "config.json").exists():
-            continue
+    for d in find_run_dirs(runs_dir, name):
         ev_path = next((p for p in (d / "eval_final.json", d / "eval.json") if p.exists()), None)
         runs.append({
             "dir": d,
@@ -189,7 +204,7 @@ def group_figure(runs_dir: Path, group: str, panels: list[tuple], ncols: int, ou
     variants = [n for n in members if not n.endswith("_baseline")]
     slot = {n: (0 if n.endswith("_baseline") else 1 + variants.index(n)) for n in members}
     nrows = int(np.ceil(len(panels) / ncols))
-    fig, axes = plt.subplots(nrows, ncols, figsize=(4.0 * ncols, 2.9 * nrows), squeeze=False)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(PANEL_W * ncols, PANEL_H * nrows + HEADER_IN), squeeze=False)
     for ax, (ptitle, getter, ylabel, log) in zip(axes.flat, panels):
         for name, label in members.items():
             if loaded[name]:
@@ -201,59 +216,70 @@ def group_figure(runs_dir: Path, group: str, panels: list[tuple], ncols: int, ou
     for ax in list(axes.flat)[len(panels):]:
         ax.set_visible(False)
     handles, labels = axes.flat[0].get_legend_handles_labels()
-    fig.tight_layout(rect=(0, 0, 1, 1 - 0.55 / fig.get_figheight()))
-    fig.legend(handles, labels, loc="lower left", ncol=len(labels), handlelength=3.0, labelcolor=INK,
-               bbox_to_anchor=(0.01, 1 - 0.5 / fig.get_figheight()), borderaxespad=0)
-    fig.text(0.01, 1 - 0.12 / fig.get_figheight(), title, ha="left", va="top",
-             fontsize=12, fontweight="semibold", color=INK)
-    fig.savefig(out, dpi=200, bbox_inches="tight")
-    plt.close(fig)
-    print(f"[plot] wrote {out}")
+    finish_figure(fig, handles, labels, title, out)
     return True
 
 
+def finish_figure(fig, handles, labels, title: str, out: Path) -> None:
+    """Title and one shared legend in a header band above the panels, then save."""
+    h = fig.get_figheight()
+    fig.tight_layout(rect=(0, 0, 1, 1 - 0.36 / h), w_pad=1.2)  # tight_layout adds its own padding
+    fig.legend(handles, labels, loc="lower left", ncol=len(labels), handlelength=3.0, labelcolor=INK,
+               bbox_to_anchor=(0.005, 1 - 0.50 / h), borderaxespad=0, columnspacing=1.6)
+    fig.text(0.005, 1 - 0.04 / h, title, ha="left", va="top", fontsize=12, fontweight="semibold", color=INK)
+    fig.savefig(out, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[plot] wrote {out}")
+
+
+def roll3(y: np.ndarray) -> np.ndarray:
+    return pd.Series(y, dtype=float).rolling(3, min_periods=1, center=True).mean().to_numpy()
+
+
+def normalised_curves(r: dict):
+    """Binned return rescaled so 0 = the first populated bins (≈ untrained policy) and
+    1 = the best smoothed bin; the within-bin std is rescaled by the same range."""
+    total = int(r["config"]["total_timesteps"])
+    x, m, s = binned(r["episodes"], total)
+    sm = roll3(m)
+    populated = sm[~np.isnan(sm)]
+    lo, hi = populated[:3].mean(), populated.max()
+    rng = max(hi - lo, 1e-8)
+    return x / total, (sm - lo) / rng, roll3(s) / rng
+
+
 def comparison_figure(runs_dir: Path, out: Path) -> bool:
-    """DQN vs PPO baselines: raw learning curves and within-training variance,
-    plus both on a common normalised scale (one y-axis, unit-less)."""
+    """DQN vs PPO baselines: both raw learning curves (dots = single episodes, line = mean
+    per step bin, band = ±1 std inside the bin), then both on one unit-less scale:
+    normalised progress (sample efficiency) and normalised within-bin spread (variance)."""
     pairs = [("dqn_baseline", "DQN · Breakout", "game score"), ("ppo_baseline", "PPO · BipedalWalker", "episode reward")]
     loaded = {n: load_runs(runs_dir, n) for n, _, _ in pairs}
     if not all(loaded.values()):
         print("[plot] comparison: needs both dqn_baseline and ppo_baseline, skipping")
         return False
-    fig, axes = plt.subplots(1, 3, figsize=(13, 3.4))
-    norm_curves = {}
+    fig, axes = plt.subplots(1, 4, figsize=(PANEL_W * 4, PANEL_H + HEADER_IN))
     for k, (name, label, ylabel) in enumerate(pairs):
-        ax = axes[k]
-        r = loaded[name][0]
+        ax, r = axes[k], loaded[name][0]
         ep = r["episodes"]
-        total = int(r["config"]["total_timesteps"])
-        ax.scatter(ep["step"], ep["return"], s=4, color=SERIES[k], alpha=0.12, lw=0, rasterized=True)
-        x, m, s = binned(ep, total)
-        ax.plot(x, m, color=SERIES[k], lw=1.8, label="bin mean")
-        ax.fill_between(x, m - s, m + s, color=SERIES[k], alpha=0.18, lw=0, label="±1 std within bin")
-        ax.set_title(label)
+        x, m, s = binned(ep, int(r["config"]["total_timesteps"]))
+        ax.scatter(ep["step"], ep["return"], s=3, color=SERIES[k], alpha=0.18, lw=0, rasterized=True)
+        ax.fill_between(x, m - s, m + s, color=SERIES[k], alpha=0.18, lw=0)
+        ax.plot(x, m, color=SERIES[k], lw=1.6, ls=DASHES[k], label=label)
+        ax.set_title(f"{label.split(' · ')[1]}: raw returns")
         ax.set_ylabel(ylabel)
         ax.set_xlabel("environment steps")
         ax.xaxis.set_major_formatter(steps_fmt)
-        ax.legend(loc="upper left", fontsize=8)
-        # normalise: 0 = first populated bins (≈ random policy) performance, 1 = best bin
-        populated = m[~np.isnan(m)]
-        lo, hi = populated[:3].mean(), populated.max()
-        rng = max(hi - lo, 1e-8)
-        norm_curves[label] = (x / total, (m - lo) / rng, s / rng)
-
-    ax = axes[2]
-    for k, (label, (xf, mn, sn)) in enumerate(norm_curves.items()):
-        ax.plot(xf, mn, color=SERIES[k], lw=1.8, ls=DASHES[k], label=f"{label}: normalised return")
-        ax.plot(xf, sn, color=SERIES[k], lw=1.2, ls=DASHES[2], alpha=0.9, label=f"{label}: within-bin std")
-    ax.set_title("Normalised progress vs. variance")
-    ax.set_xlabel("fraction of training budget")
-    ax.set_ylabel("× (best − initial) return")
-    ax.legend(loc="upper left", fontsize=7)
-    fig.tight_layout()
-    fig.savefig(out, dpi=200, bbox_inches="tight")
-    plt.close(fig)
-    print(f"[plot] wrote {out}")
+        xf, mn, sn = normalised_curves(r)
+        axes[2].plot(xf, mn, color=SERIES[k], lw=1.6, ls=DASHES[k])
+        axes[3].plot(xf, sn, color=SERIES[k], lw=1.6, ls=DASHES[k])
+    axes[2].set_title("Normalised progress")
+    axes[2].set_ylabel("0 = initial, 1 = best")
+    axes[3].set_title("Normalised within-bin std")
+    axes[3].set_ylabel("std ÷ (best − initial)")
+    for ax in axes[2:]:
+        ax.set_xlabel("fraction of training budget")
+    handles = [axes[0].get_lines()[0], axes[1].get_lines()[0]]
+    finish_figure(fig, handles, [p[1] for p in pairs], "DQN vs. PPO · baseline learning curves", out)
     return True
 
 
@@ -261,7 +287,8 @@ def comparison_figure(runs_dir: Path, out: Path) -> bool:
 # Summary table
 # --------------------------------------------------------------------------- #
 def summarise(runs_dir: Path) -> pd.DataFrame:
-    names = sorted({d.name.rsplit("_s", 1)[0] for d in runs_dir.glob("*_s*") if (d / "config.json").exists()})
+    names = sorted({d.name.rsplit("_s", 1)[0] for d in runs_dir.rglob("*_s*")
+                    if d.is_dir() and (d / "config.json").exists()})
     rows = []
     for name in names:
         for r in load_runs(runs_dir, name):
@@ -329,28 +356,25 @@ def main(argv=None) -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     R = args.runs_dir
 
-    dqn_common = [
-        ("Episodic return (full game score)", g_return, "score", False),
-        ("Average max-Q on fixed probe states", g_train("probe_max_q", 0.01), "max_a Q(s,a)", False),
-        ("TD loss (Huber)", g_train("td_loss"), "loss", True),
-    ]
+    ret = ("Episodic return", g_return, "full-game score", False)
+    probe_q = ("Avg max-Q, probe states", g_train("probe_max_q", 0.01), "max_a Q(s, a)", False)
+    td = ("TD loss (Huber)", g_train("td_loss"), "loss", True)
     group_figure(R, "dqn_target_update",
-                 dqn_common + [("Q-value volatility |ΔQ| between logs", g_q_volatility, "|Δ avg max-Q|", False)],
-                 2, args.out_dir / "fig_dqn_target_update.png", "DQN · target-network update frequency")
+                 [ret, probe_q, td, ("Q volatility |ΔQ| per 1k steps", g_q_volatility, "|Δ avg max-Q|", False)],
+                 4, args.out_dir / "fig_dqn_target_update.png", "DQN · target-network update frequency")
     group_figure(R, "dqn_exploration",
-                 dqn_common + [("Exploration rate ε", g_train("epsilon", 0.001), "ε", False)],
-                 2, args.out_dir / "fig_dqn_exploration.png", "DQN · ε-greedy exploration schedule")
+                 [ret, ("Exploration rate ε", g_train("epsilon", 0.001), "ε", False), probe_q, td],
+                 4, args.out_dir / "fig_dqn_exploration.png", "DQN · ε-greedy exploration schedule")
 
-    ppo_panels = [
-        ("Episodic reward", g_return, "reward", False),
-        ("Approx. KL(old ‖ new) per update", g_train("approx_kl"), "KL", True),
-        ("Value loss", g_train("value_loss"), "loss", True),
-        ("Policy entropy", g_train("entropy"), "nats", False),
-        ("Share of ratios outside [0.8, 1.2]", g_train("ratio_dev_frac"), "fraction", False),
-        ("Explained variance of value fn", g_train("explained_variance"), "R²", False),
-    ]
-    group_figure(R, "ppo_clip", ppo_panels, 3, args.out_dir / "fig_ppo_clip.png", "PPO · clipping range ε")
-    group_figure(R, "ppo_gae", ppo_panels, 3, args.out_dir / "fig_ppo_gae.png", "PPO · GAE λ (advantage horizon)")
+    reward = ("Episodic reward", g_return, "reward", False)
+    kl = ("Approx. KL per update", g_train("approx_kl"), "KL(old ‖ new)", True)
+    vloss = ("Value loss", g_train("value_loss"), "loss", True)
+    entropy = ("Policy entropy", g_train("entropy"), "nats", False)
+    group_figure(R, "ppo_clip", [reward, kl, entropy, vloss],
+                 4, args.out_dir / "fig_ppo_clip.png", "PPO · clipping range ε")
+    group_figure(R, "ppo_gae",
+                 [reward, vloss, ("Explained variance (critic)", g_train("explained_variance"), "R²", False), entropy],
+                 4, args.out_dir / "fig_ppo_gae.png", "PPO · GAE λ (advantage horizon)")
     comparison_figure(R, args.out_dir / "fig_dqn_vs_ppo.png")
 
     df = summarise(R)
