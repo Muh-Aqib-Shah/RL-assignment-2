@@ -1,0 +1,11 @@
+# Python 3.10 - 3.12 recommended (tested with 3.11 on Windows, CPU-only torch)
+torch>=2.2
+gymnasium[atari,box2d]>=1.0
+ale-py>=0.9
+opencv-python-headless
+numpy
+pandas
+matplotlib
+imageio
+imageio-ffmpeg
+pytest
